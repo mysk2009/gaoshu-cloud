@@ -12,6 +12,7 @@ TARGET_FILES = (
     "cloud/routes_admin.py",
     "cloud/routes_sync.py",
     "cloud/routes_teacher.py",
+    "cloud/routes_teacher_accounts.py",
     "cloud/schema.py",
     "cloud/export_xlsx.py",
 )

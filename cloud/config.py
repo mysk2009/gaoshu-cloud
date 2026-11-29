@@ -31,6 +31,7 @@ class Settings:
     admin_token: str
     teacher_password: str
     secret_key: str
+    admin_secret: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -60,4 +61,5 @@ class Settings:
             admin_token=os.getenv("CLOUD_ADMIN_TOKEN", ""),
             teacher_password=os.getenv("CLOUD_TEACHER_PASSWORD", ""),
             secret_key=secret_key,
+            admin_secret=os.getenv("CLOUD_ADMIN_SECRET", ""),
         )

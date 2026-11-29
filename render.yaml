@@ -16,6 +16,8 @@ services:
         sync: false
       - key: CLOUD_ADMIN_TOKEN
         generateValue: true
+      - key: CLOUD_ADMIN_SECRET
+        generateValue: true
       - key: CLOUD_TEACHER_PASSWORD
         sync: false
       - key: CLOUD_SECRET_KEY

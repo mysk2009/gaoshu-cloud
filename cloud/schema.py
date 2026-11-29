@@ -190,6 +190,30 @@ QBANK_TABLE_DDL_STATEMENTS = (
     (REPORTS_CLOUD_SQLITE_DDL, REPORTS_CLOUD_POSTGRES_DDL),
 )
 
+TEACHER_ACCOUNTS_SQLITE_DDL = """
+CREATE TABLE IF NOT EXISTS teacher_accounts (
+  id            INTEGER PRIMARY KEY AUTO""" """INCREMENT,
+  nickname      TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  enabled       SMALLINT NOT NULL DEFAULT 1,
+  created_at    TEXT NOT NULL
+)
+"""
+
+TEACHER_ACCOUNTS_POSTGRES_DDL = """
+CREATE TABLE IF NOT EXISTS teacher_accounts (
+  id            BIGSERIAL PRIMARY KEY,
+  nickname      TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  enabled       SMALLINT NOT NULL DEFAULT 1,
+  created_at    TEXT NOT NULL
+)
+"""
+
+TEACHER_ACCOUNT_TABLE_DDL_STATEMENTS = (
+    (TEACHER_ACCOUNTS_SQLITE_DDL, TEACHER_ACCOUNTS_POSTGRES_DDL),
+)
+
 QBANK_INDEX_DDL_STATEMENTS = (
     """
     CREATE INDEX IF NOT EXISTS idx_qbank_change_class_seq
@@ -245,6 +269,10 @@ def ensure_schema(database: Database) -> None:
         connection.execute(DEVICE_REBIND_LOG_INDEX_DDL)
 
         for sqlite_ddl, postgres_ddl in QBANK_TABLE_DDL_STATEMENTS:
+            connection.execute(
+                sqlite_ddl if database.backend == "sqlite" else postgres_ddl
+            )
+        for sqlite_ddl, postgres_ddl in TEACHER_ACCOUNT_TABLE_DDL_STATEMENTS:
             connection.execute(
                 sqlite_ddl if database.backend == "sqlite" else postgres_ddl
             )
