@@ -127,9 +127,27 @@ def _image_path(raw_name: object) -> Path:
 
 def _require_image_access(request: Request, raw_class_code: object = "") -> None:
     """Allow existing admin, teacher-token, or class-secret qbank credentials."""
+    settings = request.app.state.settings
     provided_admin = request.headers.get("X-Admin-Token", "")
-    expected_admin = request.app.state.settings.admin_token
-    if expected_admin and secrets.compare_digest(provided_admin, expected_admin):
+    expected_admin = settings.admin_token
+    if (
+        expected_admin
+        and provided_admin
+        and secrets.compare_digest(provided_admin, expected_admin)
+    ):
+        return
+
+    provided_admin_secret = request.headers.get("X-Admin-Secret", "")
+    expected_admin_secret = settings.admin_secret
+    if expected_admin_secret and provided_admin_secret and secrets.compare_digest(
+        provided_admin_secret, expected_admin_secret
+    ):
+        return
+    if (
+        expected_admin_secret
+        and provided_admin
+        and secrets.compare_digest(provided_admin, expected_admin_secret)
+    ):
         return
 
     authorization = request.headers.get("Authorization", "")
