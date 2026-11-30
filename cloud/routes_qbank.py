@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
 import secrets
+import tempfile
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse
 
 from cloud.normalize import normalize_class_code
 from cloud.routes_auth import require_teacher_class
@@ -15,6 +21,14 @@ router = APIRouter(prefix="/api")
 
 QBANK_ACTIONS = {"add", "update", "remove"}
 GLOBAL_QBANK_BATCH_SIZE = 500
+IMAGE_DIR = Path(__file__).resolve().parents[1] / "data" / "images"
+IMAGE_NAME_PATTERN = re.compile(r"[A-Za-z0-9._-]+\.(?:png|jpg|jpeg|webp)")
+IMAGE_MEDIA_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
 
 
 async def _json_object(request: Request) -> dict[str, Any]:
@@ -86,6 +100,153 @@ def _require_admin(request: Request) -> None:
     expected = request.app.state.settings.admin_token
     if not expected or not secrets.compare_digest(provided, expected):
         raise HTTPException(status_code=401, detail="管理员口令不正确")
+
+
+def _valid_image_name(raw_name: object) -> str:
+    if not isinstance(raw_name, str):
+        raise HTTPException(status_code=400, detail="图片文件名不合法")
+    name = raw_name
+    if ".." in name or not IMAGE_NAME_PATTERN.fullmatch(name):
+        raise HTTPException(
+            status_code=400,
+            detail="图片文件名只允许字母、数字、点、下划线和短横线，"
+            "且扩展名必须是 png、jpg、jpeg 或 webp",
+        )
+    return name
+
+
+def _image_path(raw_name: object) -> Path:
+    name = _valid_image_name(raw_name)
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    target = IMAGE_DIR / name
+    image_root = IMAGE_DIR.resolve()
+    if target.resolve(strict=False).parent != image_root:
+        raise HTTPException(status_code=400, detail="图片文件名不合法")
+    return target
+
+
+def _require_image_access(request: Request, raw_class_code: object = "") -> None:
+    """Allow existing admin, teacher-token, or class-secret qbank credentials."""
+    provided_admin = request.headers.get("X-Admin-Token", "")
+    expected_admin = request.app.state.settings.admin_token
+    if expected_admin and secrets.compare_digest(provided_admin, expected_admin):
+        return
+
+    authorization = request.headers.get("Authorization", "")
+    if authorization:
+        require_teacher_class(request, raw_class_code)
+        return
+
+    class_code = normalize_class_code(raw_class_code)
+    if not class_code:
+        raise HTTPException(status_code=401, detail="请先登录班级或使用管理员口令")
+    _require_class_secret(request, class_code)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@router.get("/qbank/images/manifest")
+async def qbank_image_manifest(
+    request: Request,
+    class_code: str = "",
+) -> dict:
+    _require_image_access(request, class_code)
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    items = []
+    for path in sorted(IMAGE_DIR.iterdir(), key=lambda item: item.name):
+        if not path.is_file():
+            continue
+        if not IMAGE_NAME_PATTERN.fullmatch(path.name) or ".." in path.name:
+            continue
+        try:
+            _image_path(path.name)
+        except HTTPException:
+            continue
+        stat = path.stat()
+        items.append(
+            {
+                "name": path.name,
+                "size": stat.st_size,
+                "sha256": _sha256_file(path),
+            }
+        )
+    return {"ok": True, "items": items}
+
+
+@router.get("/qbank/images/{name}")
+async def qbank_image(
+    request: Request,
+    name: str,
+    class_code: str = "",
+) -> FileResponse:
+    _require_image_access(request, class_code)
+    path = _image_path(name)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="图片不存在")
+    media_type = IMAGE_MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+    return FileResponse(
+        path,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@router.post("/qbank/images")
+async def qbank_image_upload(
+    request: Request,
+    name: str = "",
+    class_code: str = "",
+) -> dict:
+    _require_image_access(request, class_code)
+    path = _image_path(name)
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=400, detail="图片内容不能为空")
+    incoming_sha256 = hashlib.sha256(data).hexdigest()
+
+    if path.is_file():
+        existing_sha256 = _sha256_file(path)
+        if secrets.compare_digest(existing_sha256, incoming_sha256):
+            return {
+                "ok": True,
+                "created": False,
+                "name": path.name,
+                "size": path.stat().st_size,
+                "sha256": existing_sha256,
+            }
+        raise HTTPException(
+            status_code=409,
+            detail="同名图片已存在但内容不同，请换一个文件名后重试",
+        )
+
+    temporary_path = None
+    try:
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=".upload-",
+            suffix=".tmp",
+            dir=IMAGE_DIR,
+        )
+        temporary_path = Path(temporary_name)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink(missing_ok=True)
+
+    return {
+        "ok": True,
+        "created": True,
+        "name": path.name,
+        "size": len(data),
+        "sha256": incoming_sha256,
+    }
 
 
 def _normalize_global_change(change: object) -> tuple[str, str, str | None] | None:
