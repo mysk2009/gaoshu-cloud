@@ -68,6 +68,53 @@ CREATE TABLE IF NOT EXISTS classes_cloud (
     """,
 )
 
+LEADERBOARD_DAILY_SQLITE_DDL = """
+CREATE TABLE IF NOT EXISTS leaderboard_daily (
+  snapshot_date TEXT NOT NULL,
+  class_code    TEXT NOT NULL,
+  student_no    TEXT NOT NULL,
+  done_count    INTEGER NOT NULL,
+  correct_count INTEGER NOT NULL,
+  accuracy      REAL NOT NULL,
+  avg_seconds   REAL NOT NULL,
+  score         REAL NOT NULL,
+  rank          INTEGER NOT NULL,
+  computed_at   TEXT NOT NULL,
+  PRIMARY KEY (snapshot_date, class_code, student_no)
+)
+"""
+
+LEADERBOARD_DAILY_POSTGRES_DDL = """
+CREATE TABLE IF NOT EXISTS leaderboard_daily (
+  snapshot_date TEXT NOT NULL,
+  class_code    TEXT NOT NULL,
+  student_no    TEXT NOT NULL,
+  done_count    INTEGER NOT NULL,
+  correct_count INTEGER NOT NULL,
+  accuracy      REAL NOT NULL,
+  avg_seconds   REAL NOT NULL,
+  score         REAL NOT NULL,
+  rank          INTEGER NOT NULL,
+  computed_at   TEXT NOT NULL,
+  PRIMARY KEY (snapshot_date, class_code, student_no)
+)
+"""
+
+LEADERBOARD_TABLE_DDL_STATEMENTS = (
+    (LEADERBOARD_DAILY_SQLITE_DDL, LEADERBOARD_DAILY_POSTGRES_DDL),
+)
+
+LEADERBOARD_INDEX_DDL_STATEMENTS = (
+    """
+    CREATE INDEX IF NOT EXISTS ix_lb_daily_class_rank
+    ON leaderboard_daily(snapshot_date, class_code, rank)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_ac_class_student
+    ON attempts_cloud(class_code, student_no)
+    """,
+)
+
 DEVICE_REBIND_LOG_SQLITE_DDL = (
     """
 CREATE TABLE IF NOT EXISTS device_rebind_log (
@@ -278,6 +325,10 @@ def ensure_schema(database: Database) -> None:
             )
         for statement in QBANK_INDEX_DDL_STATEMENTS:
             connection.execute(statement)
+        for sqlite_ddl, postgres_ddl in LEADERBOARD_TABLE_DDL_STATEMENTS:
+            connection.execute(
+                sqlite_ddl if database.backend == "sqlite" else postgres_ddl
+            )
 
         if database.backend == "sqlite":
             columns = [
@@ -369,3 +420,7 @@ def ensure_schema(database: Database) -> None:
             f"[cloud] backfilled attempts.student_no rows={backfilled}{suffix}",
             flush=True,
         )
+
+        # attempts_cloud.student_no may be added by the migration above.
+        for statement in LEADERBOARD_INDEX_DDL_STATEMENTS:
+            connection.execute(statement)

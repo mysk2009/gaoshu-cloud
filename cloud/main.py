@@ -13,6 +13,10 @@ from cloud.db import Database
 from cloud.export_xlsx import router as export_router
 from cloud.routes_admin import router as admin_router
 from cloud.routes_board import router as board_router
+from cloud.routes_leaderboard import (
+    router as leaderboard_router,
+    schedule_today_leaderboard_if_missing,
+)
 from cloud.routes_qbank import router as qbank_router
 from cloud.routes_sync import router as sync_router
 from cloud.routes_teacher import router as teacher_router
@@ -32,6 +36,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             ensure_schema(database)
             app.state.schema_ready = True
+            schedule_today_leaderboard_if_missing(database)
         except Exception:
             # Keep the process reachable so /api/health can report db="down".
             app.state.schema_ready = False
@@ -60,6 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # This router serves both class-scoped and global qbank endpoints.
     app.include_router(qbank_router)
     app.include_router(board_router)
+    app.include_router(leaderboard_router)
     app.include_router(teacher_router)
     app.include_router(teacher_accounts_router)
     app.include_router(export_router)
