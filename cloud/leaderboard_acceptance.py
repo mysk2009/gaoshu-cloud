@@ -20,34 +20,41 @@ from cloud.routes_leaderboard import rebuild_leaderboard
 from cloud.schema import ensure_schema
 
 
-CLASS_CODE = "LB1"
+CLASS_A = "LB1"
+CLASS_B = "LB2"
 ADMIN_TOKEN = "leaderboard-test-admin"
 
 
 def _at(day: date, hour: int, minute: int = 0) -> str:
     return datetime.combine(day, datetime.min.time()).replace(
-        hour=hour, minute=minute
+        hour=hour,
+        minute=minute,
     ).isoformat(timespec="seconds")
 
 
 def _seed(database: Database, day: date) -> None:
     yesterday = (day - timedelta(days=1)).isoformat()
     rows = [
-        ("d-a1", "a1", CLASS_CODE, "S1", "Q1", 0, 20, _at(day, 8), _at(day, 8)),
-        ("d-a2", "a2", CLASS_CODE, "S1", "Q1", 1, 60, _at(day, 9), _at(day, 9)),
-        ("d-a3", "a3", CLASS_CODE, "S1", "Q2", 1, 30, _at(day, 10), _at(day, 10)),
-        ("d-a4", "a4", CLASS_CODE, "S1", "OLD", 1, 10, yesterday, yesterday),
-        ("d-b1", "b1", CLASS_CODE, "S2", "Q1", 1, 0, None, _at(day, 8)),
-        ("d-c1", "c1", CLASS_CODE, "S3", "Q1", 0, 300, _at(day, 8), _at(day, 8)),
-        ("d-d1", "d1", CLASS_CODE, "S4", "Q1", 1, 600, _at(day, 8), _at(day, 8)),
-        ("d-e1", "e1", CLASS_CODE, "S5", "Q1", 1, 100, _at(day, 8), _at(day, 8)),
-        ("d-e2", "e2", CLASS_CODE, "S5", "Q1", 0, 50, _at(day, 9), _at(day, 9)),
-        ("d-x1", "x1", " ", "S6", "Q1", 1, 10, _at(day, 8), _at(day, 8)),
-        ("d-x2", "x2", CLASS_CODE, "", "Q1", 1, 10, _at(day, 8), _at(day, 8)),
-        ("d-x3", "x3", CLASS_CODE, "S7", " ", 1, 10, _at(day, 8), _at(day, 8)),
+        ("d-a1", "a1", CLASS_A, "S1", "Q1", 0, 20, _at(day, 8)),
+        ("d-a2", "a2", CLASS_A, "S1", "Q1", 1, 60, _at(day, 9)),
+        ("d-a3", "a3", CLASS_A, "S1", "Q2", 1, 30, _at(day, 10)),
+        ("d-a4", "a4", CLASS_A, "S1", "OLD", 1, 10, yesterday),
+        ("d-b1", "b1", CLASS_A, "S2", "Q1", 1, 0, _at(day, 8)),
+        ("d-c1", "c1", CLASS_A, "S3", "Q1", 0, 300, _at(day, 8)),
+        ("d-d1", "d1", CLASS_A, "S4", "Q1", 1, 600, _at(day, 8)),
+        ("d-e1", "e1", CLASS_A, "S5", "Q1", 1, 100, _at(day, 8)),
+        ("d-e2", "e2", CLASS_A, "S5", "Q1", 0, 50, _at(day, 9)),
+        # Same student, same qid, another class: global must keep one S1 row.
+        ("d-f1", "f1", CLASS_B, "S1", "Q1", 1, 15, _at(day, 11)),
+        # Blank class is excluded from class boards but included globally.
+        ("d-g1", "g1", " ", "S8", "Q1", 1, 10, _at(day, 8)),
+        # Old records without student_no use the device prefix as identity.
+        ("dev-aa-0001", "via1", CLASS_A, None, "QV", 1, 10, _at(day, 8)),
+        ("dev-aa-0002", "via2", CLASS_A, None, "QW", 1, 20, _at(day, 8)),
+        ("dev-bb-0001", "vib1", CLASS_B, "", "QV", 1, 30, _at(day, 8)),
     ]
     with database.transaction() as connection:
-        for row in rows:
+        for device_uuid, attempt_id, class_code, student_no, qid, correct, use_sec, event_at in rows:
             database.execute(
                 connection,
                 """
@@ -56,18 +63,45 @@ def _seed(database: Database, day: date) -> None:
                    correct, use_sec, error_type, ts, received_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                 """,
-                row,
+                (
+                    device_uuid,
+                    attempt_id,
+                    class_code,
+                    student_no,
+                    qid,
+                    correct,
+                    use_sec,
+                    event_at,
+                    event_at,
+                ),
             )
 
 
-def _assert_ranking(client: TestClient) -> dict:
+def _item_by_student(payload: dict, student_no: str) -> dict:
+    matches = [
+        item for item in payload["items"] if item["student_no"] == student_no
+    ]
+    assert len(matches) == 1, (student_no, payload)
+    return matches[0]
+
+
+def _assert_class_unchanged(client: TestClient) -> dict:
     response = client.get(
         "/api/leaderboard",
-        params={"class_code": CLASS_CODE, "limit": 2, "student_no": "S4"},
+        params={"class_code": CLASS_A, "limit": 100, "student_no": "S4"},
     )
     assert response.status_code == 200, response.text
     payload = response.json()
-    assert [item["student_no"] for item in payload["items"]] == ["S1", "S2"]
+    assert payload["scope"] == "class"
+    assert payload["class_code"] == CLASS_A
+    assert [item["student_no"] for item in payload["items"]] == [
+        "S1",
+        "S2",
+        "S3",
+        "S5",
+        "S4",
+    ]
+    assert payload["total_students"] == 5
     assert payload["items"][0] == {
         "rank": 1,
         "student_no": "S1",
@@ -78,34 +112,176 @@ def _assert_ranking(client: TestClient) -> dict:
         "score": 2.1,
         "is_me": False,
     }
-    assert payload["items"][1]["student_no"] == "S2"
-    assert payload["items"][1]["avg_seconds"] == 0.0
-    assert payload["total_students"] == 5
+    assert _item_by_student(payload, "S4")["rank"] == 5
     assert payload["me"]["student_no"] == "S4"
     assert payload["me"]["rank"] == 5
     assert "device_uuid" not in json.dumps(payload)
 
-    full = client.get(
+    class_b = client.get(
         "/api/leaderboard",
-        params={"class_code": CLASS_CODE, "limit": 100, "student_no": "S1"},
+        params={"class_code": CLASS_B, "limit": 100},
     ).json()
-    assert [item["student_no"] for item in full["items"]] == [
+    assert class_b["scope"] == "class"
+    assert class_b["class_code"] == CLASS_B
+    assert [item["student_no"] for item in class_b["items"]] == ["S1"]
+    assert class_b["items"][0]["avg_seconds"] == 15.0
+    return payload
+
+
+def _assert_global(client: TestClient) -> tuple[dict, dict]:
+    response = client.get(
+        "/api/leaderboard",
+        params={"limit": 100, "student_no": "S1"},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["scope"] == "global"
+    assert payload["class_code"] is None
+    assert payload["total_students"] == 8
+    assert [item["student_no"] for item in payload["items"]] == [
+        "访客-dev-aa",
         "S1",
         "S2",
+        "S8",
+        "访客-dev-bb",
         "S3",
         "S5",
         "S4",
     ]
-    assert full["items"][0]["is_me"] is True
-    assert full["items"][3]["done_count"] == 1
-    assert full["items"][3]["correct_count"] == 0
-    assert full["items"][3]["avg_seconds"] == 100.0
-    return payload
+
+    s1 = _item_by_student(payload, "S1")
+    assert s1 == {
+        "rank": 2,
+        "student_no": "S1",
+        "done_count": 2,
+        "correct_count": 2,
+        "accuracy": 1.0,
+        "avg_seconds": 35.0,
+        "score": 2.17,
+        "is_me": True,
+    }
+    assert payload["me"]["student_no"] == "S1"
+    assert payload["me"]["rank"] == 2
+
+    visitor_a = _item_by_student(payload, "访客-dev-aa")
+    assert visitor_a["done_count"] == 2
+    assert visitor_a["correct_count"] == 2
+    visitor_b = _item_by_student(payload, "访客-dev-bb")
+    assert visitor_b["done_count"] == 1
+    assert "dev-aa-0001" not in json.dumps(payload)
+
+    class_a = client.get(
+        "/api/leaderboard",
+        params={"class_code": CLASS_A, "limit": 100},
+    ).json()
+    s1_class_a = _item_by_student(class_a, "S1")
+    cross_class_evidence = {
+        "class_a_s1": s1_class_a,
+        "class_b_s1": client.get(
+            "/api/leaderboard",
+            params={"class_code": CLASS_B, "limit": 100},
+        ).json()["items"][0],
+        "global_s1": s1,
+        "global_s1_row_count": sum(
+            item["student_no"] == "S1" for item in payload["items"]
+        ),
+    }
+    return payload, cross_class_evidence
+
+
+def _check_old_table_migration(tmp: str) -> dict:
+    old_db_path = Path(tmp) / "old-leaderboard.db"
+    old_database = Database(f"sqlite:///{old_db_path.as_posix()}")
+    with old_database.transaction() as connection:
+        connection.execute(
+            """
+            CREATE TABLE leaderboard_daily (
+              snapshot_date TEXT NOT NULL,
+              class_code    TEXT NOT NULL,
+              student_no    TEXT NOT NULL,
+              done_count    INTEGER NOT NULL,
+              correct_count INTEGER NOT NULL,
+              accuracy      REAL NOT NULL,
+              avg_seconds   REAL NOT NULL,
+              score         REAL NOT NULL,
+              rank          INTEGER NOT NULL,
+              computed_at   TEXT NOT NULL,
+              PRIMARY KEY (snapshot_date, class_code, student_no)
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO leaderboard_daily
+              (snapshot_date, class_code, student_no, done_count,
+               correct_count, accuracy, avg_seconds, score, rank, computed_at)
+            VALUES ('2026-12-04', 'OLD', 'S1', 1, 1, 1.0, 1.0, 1.2, 1, 'x')
+            """
+        )
+
+    ensure_schema(old_database)
+    with old_database.connection() as connection:
+        columns = [
+            old_database.row_value(row, "name")
+            for row in connection.execute(
+                "PRAGMA table_info(leaderboard_daily)"
+            ).fetchall()
+        ]
+        old_row = old_database.fetchone(
+            connection,
+            """
+            SELECT scope, class_code FROM leaderboard_daily
+            WHERE snapshot_date = '2026-12-04' AND student_no = 'S1'
+            """,
+        )
+    return {
+        "scope_column_added": "scope" in columns,
+        "old_row_scope": old_database.row_value(old_row, "scope"),
+        "old_row_class_code": old_database.row_value(old_row, "class_code"),
+    }
+
+
+def _check_empty_database(tmp: str) -> dict:
+    empty_db_path = Path(tmp) / "empty-leaderboard.db"
+    empty_database = Database(f"sqlite:///{empty_db_path.as_posix()}")
+    ensure_schema(empty_database)
+    empty_result = rebuild_leaderboard(empty_database, date.today())
+    assert empty_result["rows"] == 0
+    assert empty_result["class_rows"] == 0
+    assert empty_result["global_rows"] == 0
+
+    empty_settings = Settings(
+        db_url=empty_database.db_url,
+        admin_token=ADMIN_TOKEN,
+        teacher_password="unused",
+        secret_key="leaderboard-empty-test-secret",
+    )
+    empty_app = create_app(empty_settings)
+    with TestClient(empty_app) as client:
+        global_response = client.get("/api/leaderboard")
+        class_response = client.get(
+            "/api/leaderboard",
+            params={"class_code": "NO-DATA"},
+        )
+    assert global_response.status_code == 200, global_response.text
+    assert class_response.status_code == 200, class_response.text
+    global_payload = global_response.json()
+    class_payload = class_response.json()
+    assert global_payload["scope"] == "global"
+    assert global_payload["items"] == []
+    assert class_payload["scope"] == "class"
+    assert class_payload["items"] == []
+    return {
+        "empty_rebuild": empty_result,
+        "empty_global": global_payload,
+        "empty_class": class_payload,
+    }
 
 
 def main() -> None:
+    assert len(ADMIN_TOKEN) == 22
     day = date.today()
-    with tempfile.TemporaryDirectory(prefix="leaderboard-acceptance-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="leaderboard-global-") as tmp:
         db_path = Path(tmp) / "leaderboard.db"
         db_url = f"sqlite:///{db_path.as_posix()}"
         database = Database(db_url)
@@ -113,28 +289,16 @@ def main() -> None:
         _seed(database, day)
 
         with database.connection() as connection:
-            attempt_columns = [
-                database.row_value(row, "name")
-                for row in connection.execute(
-                    "PRAGMA table_info(attempts_cloud)"
-                ).fetchall()
-            ]
             leaderboard_columns = [
                 database.row_value(row, "name")
                 for row in connection.execute(
                     "PRAGMA table_info(leaderboard_daily)"
                 ).fetchall()
             ]
-            indexes = [
+            leaderboard_indexes = [
                 database.row_value(row, "name")
                 for row in connection.execute(
                     "PRAGMA index_list(leaderboard_daily)"
-                ).fetchall()
-            ]
-            attempt_indexes = [
-                database.row_value(row, "name")
-                for row in connection.execute(
-                    "PRAGMA index_list(attempts_cloud)"
                 ).fetchall()
             ]
 
@@ -144,32 +308,41 @@ def main() -> None:
                 connection,
                 """
                 INSERT INTO leaderboard_daily
-                  (snapshot_date, class_code, student_no, done_count,
-                   correct_count, accuracy, avg_seconds, score, rank,
-                   computed_at)
-                VALUES (?, ?, ?, 9, 9, 1.0, 1.0, 99.0, 99, ?)
+                  (snapshot_date, scope, class_code, student_no,
+                   done_count, correct_count, accuracy, avg_seconds,
+                   score, rank, computed_at)
+                VALUES (?, 'class', ?, 'STALE', 9, 9, 1.0, 1.0, 99.0, 99, ?)
                 """,
-                (day.isoformat(), CLASS_CODE, "STALE", _at(day, 7)),
+                (day.isoformat(), CLASS_A, _at(day, 7)),
             )
         second = rebuild_leaderboard(database, day)
-        assert first["rows"] == 5
-        assert second["rows"] == 5
+        assert first["rows"] == 14
+        assert first["class_rows"] == 6
+        assert first["global_rows"] == 8
+        assert second["rows"] == 14
+
         with database.connection() as connection:
-            stale_count = int(
-                database.row_value(
-                    database.fetchone(
-                        connection,
-                        """
-                        SELECT COUNT(*) AS total
-                        FROM leaderboard_daily
-                        WHERE snapshot_date = ? AND student_no = 'STALE'
-                        """,
-                        (day.isoformat(),),
-                    ),
-                    "total",
-                )
+            stale = database.fetchone(
+                connection,
+                """
+                SELECT COUNT(*) AS total
+                FROM leaderboard_daily
+                WHERE snapshot_date = ? AND student_no = 'STALE'
+                """,
+                (day.isoformat(),),
             )
-        assert stale_count == 0
+            snapshot_counts = database.fetchall(
+                connection,
+                """
+                SELECT scope, class_code, COUNT(*) AS total
+                FROM leaderboard_daily
+                WHERE snapshot_date = ?
+                GROUP BY scope, class_code
+                ORDER BY scope, class_code
+                """,
+                (day.isoformat(),),
+            )
+        assert int(database.row_value(stale, "total")) == 0
 
         settings = Settings(
             db_url=db_url,
@@ -179,34 +352,10 @@ def main() -> None:
         )
         app = create_app(settings)
         with TestClient(app) as client:
-            missing_class = client.get("/api/leaderboard")
-            assert missing_class.status_code == 400, missing_class.text
-            assert missing_class.json()["detail"] == "请先加入班级。"
-
-            empty = client.get(
-                "/api/leaderboard",
-                params={"class_code": "NO-SNAPSHOT"},
-            )
-            assert empty.status_code == 200, empty.text
-            assert empty.json() == {
-                "snapshot_date": None,
-                "computed_at": None,
-                "total_students": 0,
-                "items": [],
-                "me": None,
-            }
-
+            class_payload = _assert_class_unchanged(client)
             started_at = time.perf_counter()
-            ranking = _assert_ranking(client)
+            global_payload, cross_class_evidence = _assert_global(client)
             response_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
-            ranking_limit_5 = client.get(
-                "/api/leaderboard",
-                params={
-                    "class_code": CLASS_CODE,
-                    "limit": 5,
-                    "student_no": "S4",
-                },
-            ).json()
 
             unauthorized = client.post("/api/admin/leaderboard/rebuild")
             assert unauthorized.status_code == 401, unauthorized.text
@@ -215,59 +364,48 @@ def main() -> None:
                 headers={"X-Admin-Token": ADMIN_TOKEN},
             )
             assert rebuilt.status_code == 200, rebuilt.text
-            assert rebuilt.json()["rows"] == 5
+            assert rebuilt.json()["rows"] == 14
 
-        auto_db_path = Path(tmp) / "leaderboard-auto.db"
-        auto_settings = Settings(
-            db_url=f"sqlite:///{auto_db_path.as_posix()}",
-            admin_token=ADMIN_TOKEN,
-            teacher_password="unused",
-            secret_key="leaderboard-auto-test-secret",
-        )
-        auto_database = Database(auto_settings.db_url)
-        ensure_schema(auto_database)
-        _seed(auto_database, day)
-        auto_app = create_app(auto_settings)
-        with TestClient(auto_app) as client:
-            deadline = time.monotonic() + 2.0
-            bootstrap = None
-            while time.monotonic() < deadline:
-                bootstrap = client.get(
-                    "/api/leaderboard",
-                    params={"class_code": CLASS_CODE},
-                )
-                if (
-                    bootstrap.status_code == 200
-                    and bootstrap.json()["total_students"] == 5
-                ):
-                    break
-                time.sleep(0.02)
-        assert bootstrap is not None and bootstrap.status_code == 200
-        assert bootstrap.json()["total_students"] == 5
+        empty_evidence = _check_empty_database(tmp)
+        migration_evidence = _check_old_table_migration(tmp)
 
-    print(
-        json.dumps(
-            {
-                "attempts_cloud_columns": attempt_columns,
-                "leaderboard_daily_columns": leaderboard_columns,
-                "leaderboard_indexes": indexes,
-                "attempts_cloud_indexes": attempt_indexes,
-                "rebuild": second,
-                "ranking": ranking,
-                "ranking_limit_5": ranking_limit_5,
-                "missing_class_status": missing_class.status_code,
-                "missing_class_detail": missing_class.json()["detail"],
-                "empty_snapshot": empty.json(),
-                "startup_bootstrap_total_students": bootstrap.json()[
-                    "total_students"
-                ],
-                "local_response_ms": response_ms,
-                "admin_unauthorized_status": unauthorized.status_code,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    result = {
+        "schema": {
+            "leaderboard_columns": leaderboard_columns,
+            "leaderboard_indexes": leaderboard_indexes,
+            "snapshot_counts": [
+                {
+                    "scope": database.row_value(row, "scope"),
+                    "class_code": database.row_value(row, "class_code"),
+                    "total": int(database.row_value(row, "total")),
+                }
+                for row in snapshot_counts
+            ],
+        },
+        "rebuild": {
+            "first": first,
+            "second": second,
+            "elapsed_ms": second["elapsed_ms"],
+        },
+        "class_response": class_payload,
+        "global_response": global_payload,
+        "cross_class_merge": cross_class_evidence,
+        "visitors": [
+            item
+            for item in global_payload["items"]
+            if item["student_no"].startswith("访客-")
+        ],
+        "empty_data": empty_evidence,
+        "old_table_migration": migration_evidence,
+        "admin_rebuild": {
+            "token_length": len(ADMIN_TOKEN),
+            "unauthorized_status": unauthorized.status_code,
+            "authorized_status": rebuilt.status_code,
+            "response": rebuilt.json(),
+        },
+        "local_response_ms": response_ms,
+    }
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

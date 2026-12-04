@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS classes_cloud (
 LEADERBOARD_DAILY_SQLITE_DDL = """
 CREATE TABLE IF NOT EXISTS leaderboard_daily (
   snapshot_date TEXT NOT NULL,
+  scope         TEXT NOT NULL DEFAULT 'class',
   class_code    TEXT NOT NULL,
   student_no    TEXT NOT NULL,
   done_count    INTEGER NOT NULL,
@@ -87,6 +88,7 @@ CREATE TABLE IF NOT EXISTS leaderboard_daily (
 LEADERBOARD_DAILY_POSTGRES_DDL = """
 CREATE TABLE IF NOT EXISTS leaderboard_daily (
   snapshot_date TEXT NOT NULL,
+  scope         TEXT NOT NULL DEFAULT 'class',
   class_code    TEXT NOT NULL,
   student_no    TEXT NOT NULL,
   done_count    INTEGER NOT NULL,
@@ -105,6 +107,10 @@ LEADERBOARD_TABLE_DDL_STATEMENTS = (
 )
 
 LEADERBOARD_INDEX_DDL_STATEMENTS = (
+    """
+    CREATE INDEX IF NOT EXISTS ix_lb_daily_scope_rank
+    ON leaderboard_daily(snapshot_date, scope, rank)
+    """,
     """
     CREATE INDEX IF NOT EXISTS ix_lb_daily_class_rank
     ON leaderboard_daily(snapshot_date, class_code, rank)
@@ -329,6 +335,28 @@ def ensure_schema(database: Database) -> None:
             connection.execute(
                 sqlite_ddl if database.backend == "sqlite" else postgres_ddl
             )
+
+        if database.backend == "sqlite":
+            leaderboard_columns = [
+                database.row_value(row, "name")
+                for row in connection.execute(
+                    "PRAGMA table_info(leaderboard_daily)"
+                ).fetchall()
+            ]
+            if "scope" not in leaderboard_columns:
+                connection.execute(
+                    "ALTER TABLE leaderboard_daily "
+                    "ADD COLUMN scope TEXT NOT NULL DEFAULT 'class'"
+                )
+        else:
+            connection.execute(
+                "ALTER TABLE leaderboard_daily "
+                "ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'class'"
+            )
+        connection.execute(
+            "UPDATE leaderboard_daily SET scope = 'class' "
+            "WHERE scope IS NULL OR scope = ''"
+        )
 
         if database.backend == "sqlite":
             columns = [
