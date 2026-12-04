@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date as Date, datetime, timedelta
+import hashlib
 import threading
 import time
 from typing import Any
@@ -8,7 +9,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from cloud.db import Database
-from cloud.normalize import normalize_class_code, normalize_student_no
+from cloud.normalize import normalize_class_code
 from cloud.routes_admin import _check_admin
 
 
@@ -18,7 +19,7 @@ LEADERBOARD_STATS_SQL = """
 WITH dated_attempts AS (
   SELECT
     a.class_code,
-    a.student_no,
+    a.device_uuid,
     a.qid,
     a.correct,
     a.use_sec,
@@ -28,8 +29,8 @@ WITH dated_attempts AS (
   FROM attempts_cloud AS a
   WHERE a.class_code IS NOT NULL
     AND TRIM(a.class_code) <> ''
-    AND a.student_no IS NOT NULL
-    AND TRIM(a.student_no) <> ''
+    AND a.device_uuid IS NOT NULL
+    AND TRIM(a.device_uuid) <> ''
     AND a.qid IS NOT NULL
     AND TRIM(a.qid) <> ''
     __WINDOW_FILTER__
@@ -37,19 +38,21 @@ WITH dated_attempts AS (
 ranked_attempts AS (
   SELECT
     d.class_code,
-    d.student_no,
+    d.device_uuid,
     d.qid,
     d.correct,
     d.use_sec,
     ROW_NUMBER() OVER (
-      PARTITION BY d.class_code, d.student_no, d.qid
+      PARTITION BY d.class_code, d.device_uuid, d.qid
       ORDER BY d.event_at DESC, d.received_at DESC, d.attempt_id DESC
     ) AS attempt_order
   FROM dated_attempts AS d
 )
 SELECT
   r.class_code,
-  r.student_no,
+  r.device_uuid,
+  dv.nickname,
+  dv.real_name,
   COUNT(DISTINCT r.qid) AS done_count,
   SUM(
     CASE
@@ -69,54 +72,47 @@ SELECT
     0
   ) AS avg_seconds
 FROM ranked_attempts AS r
-GROUP BY r.class_code, r.student_no
-ORDER BY r.class_code, r.student_no
+LEFT JOIN devices AS dv ON dv.device_uuid = r.device_uuid
+GROUP BY r.class_code, r.device_uuid, dv.nickname, dv.real_name
+ORDER BY r.class_code, r.device_uuid
 """
 
 GLOBAL_LEADERBOARD_STATS_SQL = """
 WITH dated_attempts AS (
   SELECT
-    CASE
-      WHEN a.student_no IS NOT NULL AND TRIM(a.student_no) <> ''
-        THEN UPPER(TRIM(a.student_no))
-      ELSE '访客-' || SUBSTR(COALESCE(a.device_uuid, ''), 1, 6)
-    END AS student_no,
-    CASE
-      WHEN a.student_no IS NOT NULL AND TRIM(a.student_no) <> ''
-        THEN 'student:' || UPPER(TRIM(a.student_no))
-      ELSE 'device:' || SUBSTR(COALESCE(a.device_uuid, ''), 1, 8)
-    END AS identity_key,
+    a.device_uuid,
     a.qid,
     a.correct,
     a.use_sec,
     a.attempt_id,
-    a.device_uuid,
     a.received_at,
     COALESCE(NULLIF(TRIM(a.ts), ''), a.received_at) AS event_at
   FROM attempts_cloud AS a
-  WHERE a.qid IS NOT NULL
+  WHERE a.device_uuid IS NOT NULL
+    AND TRIM(a.device_uuid) <> ''
+    AND a.qid IS NOT NULL
     AND TRIM(a.qid) <> ''
     __WINDOW_FILTER__
 ),
 ranked_attempts AS (
   SELECT
-    d.student_no,
-    d.identity_key,
+    d.device_uuid,
     d.qid,
     d.correct,
     d.use_sec,
     ROW_NUMBER() OVER (
-      PARTITION BY d.identity_key, d.qid
+      PARTITION BY d.device_uuid, d.qid
       ORDER BY
         COALESCE(d.event_at, '') DESC,
         COALESCE(d.received_at, '') DESC,
-        d.attempt_id DESC,
-        d.device_uuid DESC
+        d.attempt_id DESC
     ) AS attempt_order
   FROM dated_attempts AS d
 )
 SELECT
-  r.student_no,
+  r.device_uuid,
+  dv.nickname,
+  dv.real_name,
   COUNT(DISTINCT r.qid) AS done_count,
   SUM(
     CASE
@@ -136,8 +132,9 @@ SELECT
     0
   ) AS avg_seconds
 FROM ranked_attempts AS r
-GROUP BY r.student_no
-ORDER BY r.student_no
+LEFT JOIN devices AS dv ON dv.device_uuid = r.device_uuid
+GROUP BY r.device_uuid, dv.nickname, dv.real_name
+ORDER BY r.device_uuid
 """
 
 
@@ -169,7 +166,11 @@ def _window_details(
     return window_label, cutoff.isoformat()
 
 
-def _window_stats_sql(template: str, cutoff: str | None) -> str:
+def _window_stats_sql(
+    template: str,
+    cutoff: str | None,
+    snapshot_date: str | None = None,
+) -> str:
     if cutoff is None:
         return template.replace("__WINDOW_FILTER__", "")
     event_filter = """
@@ -178,8 +179,43 @@ def _window_stats_sql(template: str, cutoff: str | None) -> str:
       1,
       10
     ) >= ?
+    AND SUBSTR(
+      COALESCE(NULLIF(TRIM(a.ts), ''), a.received_at),
+      1,
+      10
+    ) <= ?
 """
     return template.replace("__WINDOW_FILTER__", event_filter)
+
+
+def _device_key(device_uuid: str) -> str:
+    return hashlib.sha256(device_uuid.strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _normalize_requested_device_key(value: str | None) -> str:
+    if not isinstance(value, str):
+        return ""
+    normalized = value.strip().lower()
+    return normalized if len(normalized) == 16 else ""
+
+
+def _display_name(
+    database: Database,
+    row: Any,
+    device_uuid: str,
+) -> str:
+    nickname = database.row_value(row, "nickname")
+    if isinstance(nickname, str) and nickname.strip():
+        return nickname.strip()
+
+    real_name = database.row_value(row, "real_name")
+    if isinstance(real_name, str):
+        compact_name = "".join(real_name.split())
+        if compact_name:
+            return compact_name[0] + "*"
+
+    suffix = device_uuid.strip()[-4:]
+    return f"同学{suffix}"
 
 
 def _aggregate_from_row(
@@ -187,6 +223,7 @@ def _aggregate_from_row(
     row: Any,
     scope: str,
 ) -> dict[str, Any]:
+    device_uuid = str(database.row_value(row, "device_uuid")).strip()
     done_count = int(database.row_value(row, "done_count") or 0)
     correct_count = int(database.row_value(row, "correct_count") or 0)
     avg_seconds = float(database.row_value(row, "avg_seconds") or 0)
@@ -203,7 +240,8 @@ def _aggregate_from_row(
             if scope == "class"
             else ""
         ),
-        "student_no": str(database.row_value(row, "student_no")),
+        "device_key": _device_key(device_uuid),
+        "display_name": _display_name(database, row, device_uuid),
         "done_count": done_count,
         "correct_count": correct_count,
         "accuracy": accuracy,
@@ -224,7 +262,8 @@ def _snapshot_rows(
             -item["score"],
             -item["correct_count"],
             item["avg_seconds"],
-            item["student_no"],
+            item["display_name"],
+            item["device_key"],
         )
     )
 
@@ -242,7 +281,8 @@ def _snapshot_rows(
                 window_label,
                 item["scope"],
                 item["class_code"],
-                item["student_no"],
+                item["device_key"],
+                item["display_name"],
                 item["done_count"],
                 item["correct_count"],
                 round(item["accuracy"], 6),
@@ -262,12 +302,13 @@ def _sample(aggregates: list[dict[str, Any]]) -> list[dict[str, Any]]:
             -item["score"],
             -item["correct_count"],
             item["avg_seconds"],
-            item["student_no"],
+            item["display_name"],
+            item["device_key"],
         ),
     )
     return [
         {
-            "student_no": item["student_no"],
+            "display_name": item["display_name"],
             "done_count": item["done_count"],
             "correct_count": item["correct_count"],
             "score": round(item["score"], 2),
@@ -287,12 +328,19 @@ def rebuild_leaderboard(
     window_label, cutoff = _window_details(snapshot_day, since_days)
     snapshot_date = snapshot_day.isoformat()
     computed_at = datetime.now().isoformat(timespec="seconds")
-    class_stats_sql = _window_stats_sql(LEADERBOARD_STATS_SQL, cutoff)
+    class_stats_sql = _window_stats_sql(
+        LEADERBOARD_STATS_SQL,
+        cutoff,
+        snapshot_date,
+    )
     global_stats_sql = _window_stats_sql(
         GLOBAL_LEADERBOARD_STATS_SQL,
         cutoff,
+        snapshot_date,
     )
-    stats_params = (cutoff,) if cutoff is not None else ()
+    stats_params = (
+        (cutoff, snapshot_date) if cutoff is not None else ()
+    )
 
     with database.transaction() as connection:
         aggregate_rows = database.fetchall(
@@ -331,7 +379,7 @@ def rebuild_leaderboard(
         database.execute(
             connection,
             """
-            DELETE FROM leaderboard_snapshot
+            DELETE FROM leaderboard_v2
             WHERE snapshot_date = ? AND window_label = ?
             """,
             (snapshot_date, window_label),
@@ -340,11 +388,11 @@ def rebuild_leaderboard(
             database.execute(
                 connection,
                 """
-                INSERT INTO leaderboard_snapshot
-                  (snapshot_date, window_label, scope, class_code, student_no,
-                   done_count, correct_count, accuracy, avg_seconds,
-                   score, rank, computed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO leaderboard_v2
+                  (snapshot_date, window_label, scope, class_code, device_key,
+                   display_name, done_count, correct_count, accuracy,
+                   avg_seconds, score, rank, computed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 row,
             )
@@ -371,7 +419,7 @@ def _snapshot_exists(
             connection,
             """
             SELECT 1 AS present
-            FROM leaderboard_snapshot
+            FROM leaderboard_v2
             WHERE snapshot_date = ? AND window_label = ?
               AND scope = 'global'
             LIMIT 1
@@ -417,17 +465,21 @@ def schedule_today_leaderboard_if_missing(database: Database) -> threading.Threa
     return thread
 
 
-def _public_item(database: Database, row: Any, me_student_no: str | None) -> dict:
-    student_no = str(database.row_value(row, "student_no"))
+def _public_item(
+    database: Database,
+    row: Any,
+    me_device_keys: set[str],
+) -> dict:
+    device_key = str(database.row_value(row, "device_key"))
     return {
         "rank": int(database.row_value(row, "rank")),
-        "student_no": student_no,
+        "display_name": str(database.row_value(row, "display_name")),
         "done_count": int(database.row_value(row, "done_count")),
         "correct_count": int(database.row_value(row, "correct_count")),
         "accuracy": round(float(database.row_value(row, "accuracy")), 4),
         "avg_seconds": round(float(database.row_value(row, "avg_seconds")), 1),
         "score": round(float(database.row_value(row, "score")), 2),
-        "is_me": bool(me_student_no and student_no == me_student_no),
+        "is_me": device_key in me_device_keys,
     }
 
 
@@ -453,14 +505,20 @@ def get_leaderboard(
     request: Request,
     class_code: str | None = None,
     limit: int = Query(default=20, ge=1, le=100),
-    student_no: str | None = None,
+    device_key: str | None = None,
+    device_uuid: str | None = None,
     since_days: int | None = Query(default=None, ge=1),
 ) -> dict:
     normalized_class_code = normalize_class_code(class_code)
     scope = "class" if normalized_class_code else "global"
     snapshot_class_code = normalized_class_code if scope == "class" else ""
     public_class_code = normalized_class_code if scope == "class" else None
-    me_student_no = normalize_student_no(student_no) or None
+    me_device_keys = set()
+    requested_device_key = _normalize_requested_device_key(device_key)
+    if requested_device_key:
+        me_device_keys.add(requested_device_key)
+    if isinstance(device_uuid, str) and device_uuid.strip():
+        me_device_keys.add(_device_key(device_uuid))
     try:
         window_label, _ = _window_details(Date.today(), since_days)
     except ValueError as exc:
@@ -472,7 +530,7 @@ def get_leaderboard(
             connection,
             """
             SELECT MAX(snapshot_date) AS snapshot_date
-            FROM leaderboard_snapshot
+            FROM leaderboard_v2
             WHERE window_label = ? AND scope = ? AND class_code = ?
             """,
             (window_label, scope, snapshot_class_code),
@@ -496,7 +554,7 @@ def get_leaderboard(
             connection,
             """
             SELECT COUNT(*) AS total_students, MAX(computed_at) AS computed_at
-            FROM leaderboard_snapshot
+            FROM leaderboard_v2
             WHERE snapshot_date = ? AND window_label = ?
               AND scope = ? AND class_code = ?
             """,
@@ -506,12 +564,12 @@ def get_leaderboard(
             connection,
             """
             SELECT
-              rank, student_no, done_count, correct_count,
+              rank, device_key, display_name, done_count, correct_count,
               accuracy, avg_seconds, score
-            FROM leaderboard_snapshot
+            FROM leaderboard_v2
             WHERE snapshot_date = ? AND window_label = ?
               AND scope = ? AND class_code = ?
-            ORDER BY rank, student_no
+            ORDER BY rank, device_key
             LIMIT ?
             """,
             (
@@ -523,28 +581,36 @@ def get_leaderboard(
             ),
         )
         me = None
-        if me_student_no:
+        if me_device_keys:
+            ordered_me_keys = sorted(me_device_keys)
+            first_me_key = ordered_me_keys[0]
+            second_me_key = (
+                ordered_me_keys[1]
+                if len(ordered_me_keys) > 1
+                else first_me_key
+            )
             me_row = database.fetchone(
                 connection,
                 """
                 SELECT
-                  rank, student_no, done_count, correct_count,
+                  rank, device_key, display_name, done_count, correct_count,
                   accuracy, avg_seconds, score
-                FROM leaderboard_snapshot
+                FROM leaderboard_v2
                 WHERE snapshot_date = ? AND window_label = ?
                   AND scope = ? AND class_code = ?
-                  AND student_no = ?
+                  AND device_key IN (?, ?)
                 """,
                 (
                     snapshot_date,
                     window_label,
                     scope,
                     snapshot_class_code,
-                    me_student_no,
+                    first_me_key,
+                    second_me_key,
                 ),
             )
             if me_row is not None:
-                me = _public_item(database, me_row, None)
+                me = _public_item(database, me_row, set())
                 me.pop("is_me")
 
     return {
@@ -555,7 +621,7 @@ def get_leaderboard(
         "computed_at": database.row_value(summary, "computed_at"),
         "total_students": int(database.row_value(summary, "total_students") or 0),
         "items": [
-            _public_item(database, row, me_student_no) for row in item_rows
+            _public_item(database, row, me_device_keys) for row in item_rows
         ],
         "me": me,
     }
