@@ -31,6 +31,8 @@ REPORT_KINDS = {
     "image_wrong",
     "other",
 }
+NICKNAME_MAX_LENGTH = 12
+NICKNAME_SEPARATOR = "·"
 
 # 云端按单实例渲染；多实例部署需把此计数迁移到 Redis。
 _binding_failures: dict[str, list[float]] = {}
@@ -53,6 +55,23 @@ def health(request: Request):
 
 def _optional_text(value: Any) -> str | None:
     return value if isinstance(value, str) else None
+
+
+def _normalize_nickname(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise HTTPException(status_code=400, detail="昵称不能为空")
+    nickname = value.strip()
+    if len(nickname) > NICKNAME_MAX_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"昵称最多 {NICKNAME_MAX_LENGTH} 个字符",
+        )
+    if NICKNAME_SEPARATOR in nickname:
+        raise HTTPException(
+            status_code=400,
+            detail=f"昵称不能包含“{NICKNAME_SEPARATOR}”",
+        )
+    return nickname
 
 
 def _binding_limited(device_uuid: str) -> bool:
@@ -132,6 +151,11 @@ async def receive_attempts(request: Request) -> dict:
     class_code = normalize_class_code(payload.get("class_code"))
     raw_device_uuid = payload.get("device_uuid")
     attempts = payload.get("attempts")
+    nickname = (
+        _normalize_nickname(payload.get("nickname"))
+        if "nickname" in payload
+        else None
+    )
     raw_reports = payload.get("reports")
     reports: list[Any] = []
     if raw_reports is not None:
@@ -169,7 +193,7 @@ async def receive_attempts(request: Request) -> dict:
             raise HTTPException(status_code=400, detail="单次提交过多，请分批")
 
         device_statement = """
-            SELECT class_code, student_no
+            SELECT class_code, student_no, nickname
             FROM devices
             WHERE device_uuid = ?
         """
@@ -193,6 +217,36 @@ async def receive_attempts(request: Request) -> dict:
                         f"这台设备已在班级 {existing_class_code} 提交过，"
                         "换班请找老师解绑"
                     ),
+                )
+        existing_nickname = (
+            database.row_value(device_row, "nickname")
+            if device_row is not None
+            else None
+        )
+        normalized_existing_nickname = (
+            existing_nickname.strip()
+            if isinstance(existing_nickname, str) and existing_nickname.strip()
+            else None
+        )
+        if (
+            nickname is not None
+            and nickname != normalized_existing_nickname
+        ):
+            nickname_row = database.fetchone(
+                connection,
+                """
+                SELECT 1 AS present
+                FROM devices
+                WHERE class_code = ? AND TRIM(nickname) = ?
+                  AND device_uuid <> ?
+                LIMIT 1
+                """,
+                (class_code, nickname, device_uuid),
+            )
+            if nickname_row is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="这个昵称已经被用了，换一个吧",
                 )
 
         student_no = normalize_student_no(payload.get("student_no"))
@@ -441,7 +495,7 @@ async def receive_attempts(request: Request) -> dict:
                 (
                     device_uuid,
                     class_code,
-                    _optional_text(payload.get("nickname")),
+                    nickname,
                     student_no,
                     real_name,
                     now,
@@ -463,7 +517,7 @@ async def receive_attempts(request: Request) -> dict:
                 (
                     class_code,
                     now,
-                    _optional_text(payload.get("nickname")),
+                    nickname,
                     student_no,
                     real_name,
                     now,

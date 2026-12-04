@@ -266,6 +266,7 @@ def _snapshot_rows(
             item["device_key"],
         )
     )
+    _apply_unique_display_names(aggregates)
 
     next_rank_by_group: dict[str, int] = {}
     snapshot_rows: list[tuple[Any, ...]] = []
@@ -315,6 +316,32 @@ def _sample(aggregates: list[dict[str, Any]]) -> list[dict[str, Any]]:
         }
         for item in ranked[:3]
     ]
+
+
+def _display_name_suffix(position: int) -> str:
+    if position <= 1:
+        return ""
+    if position <= 26:
+        return f"·{chr(ord('A') + position - 1)}"
+    return f"·{position}"
+
+
+def _apply_unique_display_names(
+    aggregates: list[dict[str, Any]],
+) -> None:
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for item in aggregates:
+        key = (
+            item["scope"],
+            item["class_code"],
+            item["display_name"],
+        )
+        groups.setdefault(key, []).append(item)
+
+    for items in groups.values():
+        ordered = sorted(items, key=lambda item: item["device_key"])
+        for position, item in enumerate(ordered, start=1):
+            item["display_name"] += _display_name_suffix(position)
 
 
 def rebuild_leaderboard(
