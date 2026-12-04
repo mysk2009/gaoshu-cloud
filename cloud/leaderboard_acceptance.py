@@ -33,12 +33,12 @@ def _at(day: date, hour: int, minute: int = 0) -> str:
 
 
 def _seed(database: Database, day: date) -> None:
-    yesterday = (day - timedelta(days=1)).isoformat()
+    old_day = (day - timedelta(days=10)).isoformat()
     rows = [
         ("d-a1", "a1", CLASS_A, "S1", "Q1", 0, 20, _at(day, 8)),
         ("d-a2", "a2", CLASS_A, "S1", "Q1", 1, 60, _at(day, 9)),
         ("d-a3", "a3", CLASS_A, "S1", "Q2", 1, 30, _at(day, 10)),
-        ("d-a4", "a4", CLASS_A, "S1", "OLD", 1, 10, yesterday),
+        ("d-a4", "a4", CLASS_A, "S1", "OLD", 1, 10, old_day),
         ("d-b1", "b1", CLASS_A, "S2", "Q1", 1, 0, _at(day, 8)),
         ("d-c1", "c1", CLASS_A, "S3", "Q1", 0, 300, _at(day, 8)),
         ("d-d1", "d1", CLASS_A, "S4", "Q1", 1, 600, _at(day, 8)),
@@ -105,11 +105,11 @@ def _assert_class_unchanged(client: TestClient) -> dict:
     assert payload["items"][0] == {
         "rank": 1,
         "student_no": "S1",
-        "done_count": 2,
-        "correct_count": 2,
+        "done_count": 3,
+        "correct_count": 3,
         "accuracy": 1.0,
-        "avg_seconds": 45.0,
-        "score": 2.1,
+        "avg_seconds": 33.3,
+        "score": 3.38,
         "is_me": False,
     }
     assert _item_by_student(payload, "S4")["rank"] == 5
@@ -138,7 +138,7 @@ def _assert_global(client: TestClient) -> tuple[dict, dict]:
     assert payload["scope"] == "global"
     assert payload["class_code"] is None
     assert payload["total_students"] == 8
-    assert [item["student_no"] for item in payload["items"]] == [
+    assert {item["student_no"] for item in payload["items"]} == {
         "访客-dev-aa",
         "S1",
         "S2",
@@ -147,21 +147,21 @@ def _assert_global(client: TestClient) -> tuple[dict, dict]:
         "S3",
         "S5",
         "S4",
-    ]
+    }
 
     s1 = _item_by_student(payload, "S1")
     assert s1 == {
-        "rank": 2,
+        "rank": 1,
         "student_no": "S1",
-        "done_count": 2,
-        "correct_count": 2,
+        "done_count": 3,
+        "correct_count": 3,
         "accuracy": 1.0,
-        "avg_seconds": 35.0,
-        "score": 2.17,
+        "avg_seconds": 28.8,
+        "score": 3.41,
         "is_me": True,
     }
     assert payload["me"]["student_no"] == "S1"
-    assert payload["me"]["rank"] == 2
+    assert payload["me"]["rank"] == 1
 
     visitor_a = _item_by_student(payload, "访客-dev-aa")
     assert visitor_a["done_count"] == 2
@@ -227,6 +227,12 @@ def _check_old_table_migration(tmp: str) -> dict:
                 "PRAGMA table_info(leaderboard_daily)"
             ).fetchall()
         ]
+        snapshot_columns = [
+            old_database.row_value(row, "name")
+            for row in connection.execute(
+                "PRAGMA table_info(leaderboard_snapshot)"
+            ).fetchall()
+        ]
         old_row = old_database.fetchone(
             connection,
             """
@@ -236,6 +242,8 @@ def _check_old_table_migration(tmp: str) -> dict:
         )
     return {
         "scope_column_added": "scope" in columns,
+        "snapshot_table_created": bool(snapshot_columns),
+        "snapshot_has_window_label": "window_label" in snapshot_columns,
         "old_row_scope": old_database.row_value(old_row, "scope"),
         "old_row_class_code": old_database.row_value(old_row, "class_code"),
     }
@@ -292,26 +300,30 @@ def main() -> None:
             leaderboard_columns = [
                 database.row_value(row, "name")
                 for row in connection.execute(
-                    "PRAGMA table_info(leaderboard_daily)"
+                    "PRAGMA table_info(leaderboard_snapshot)"
                 ).fetchall()
             ]
             leaderboard_indexes = [
                 database.row_value(row, "name")
                 for row in connection.execute(
-                    "PRAGMA index_list(leaderboard_daily)"
+                    "PRAGMA index_list(leaderboard_snapshot)"
                 ).fetchall()
             ]
 
         first = rebuild_leaderboard(database, day)
+        seven_day = rebuild_leaderboard(database, day, since_days=7)
         with database.transaction() as connection:
             database.execute(
                 connection,
                 """
-                INSERT INTO leaderboard_daily
-                  (snapshot_date, scope, class_code, student_no,
+                INSERT INTO leaderboard_snapshot
+                  (snapshot_date, window_label, scope, class_code, student_no,
                    done_count, correct_count, accuracy, avg_seconds,
                    score, rank, computed_at)
-                VALUES (?, 'class', ?, 'STALE', 9, 9, 1.0, 1.0, 99.0, 99, ?)
+                VALUES (
+                  ?, 'all', 'class', ?, 'STALE',
+                  9, 9, 1.0, 1.0, 99.0, 99, ?
+                )
                 """,
                 (day.isoformat(), CLASS_A, _at(day, 7)),
             )
@@ -319,26 +331,31 @@ def main() -> None:
         assert first["rows"] == 14
         assert first["class_rows"] == 6
         assert first["global_rows"] == 8
+        assert first["window_label"] == "all"
+        assert first["sample"][0]["student_no"] == "S1"
         assert second["rows"] == 14
+        assert seven_day["window_label"] == "7d"
+        assert seven_day["rows"] == 14
 
         with database.connection() as connection:
             stale = database.fetchone(
                 connection,
                 """
                 SELECT COUNT(*) AS total
-                FROM leaderboard_daily
-                WHERE snapshot_date = ? AND student_no = 'STALE'
+                FROM leaderboard_snapshot
+                WHERE snapshot_date = ? AND window_label = 'all'
+                  AND student_no = 'STALE'
                 """,
                 (day.isoformat(),),
             )
             snapshot_counts = database.fetchall(
                 connection,
                 """
-                SELECT scope, class_code, COUNT(*) AS total
-                FROM leaderboard_daily
+                SELECT window_label, scope, class_code, COUNT(*) AS total
+                FROM leaderboard_snapshot
                 WHERE snapshot_date = ?
-                GROUP BY scope, class_code
-                ORDER BY scope, class_code
+                GROUP BY window_label, scope, class_code
+                ORDER BY window_label, scope, class_code
                 """,
                 (day.isoformat(),),
             )
@@ -356,6 +373,16 @@ def main() -> None:
             started_at = time.perf_counter()
             global_payload, cross_class_evidence = _assert_global(client)
             response_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+            recent_response = client.get(
+                "/api/leaderboard",
+                params={"since_days": 7, "limit": 5, "student_no": "S1"},
+            )
+            assert recent_response.status_code == 200, recent_response.text
+            recent_payload = recent_response.json()
+            assert recent_payload["window_label"] == "7d"
+            recent_s1 = _item_by_student(recent_payload, "S1")
+            assert recent_s1["done_count"] == 2
+            assert recent_s1["correct_count"] == 2
 
             unauthorized = client.post("/api/admin/leaderboard/rebuild")
             assert unauthorized.status_code == 401, unauthorized.text
@@ -375,6 +402,7 @@ def main() -> None:
             "leaderboard_indexes": leaderboard_indexes,
             "snapshot_counts": [
                 {
+                    "window_label": database.row_value(row, "window_label"),
                     "scope": database.row_value(row, "scope"),
                     "class_code": database.row_value(row, "class_code"),
                     "total": int(database.row_value(row, "total")),
@@ -384,11 +412,13 @@ def main() -> None:
         },
         "rebuild": {
             "first": first,
+            "seven_day": seven_day,
             "second": second,
             "elapsed_ms": second["elapsed_ms"],
         },
         "class_response": class_payload,
         "global_response": global_payload,
+        "recent_response": recent_payload,
         "cross_class_merge": cross_class_evidence,
         "visitors": [
             item

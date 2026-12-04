@@ -102,8 +102,49 @@ CREATE TABLE IF NOT EXISTS leaderboard_daily (
 )
 """
 
+LEADERBOARD_SNAPSHOT_SQLITE_DDL = """
+CREATE TABLE IF NOT EXISTS leaderboard_snapshot (
+  snapshot_date TEXT NOT NULL,
+  window_label  TEXT NOT NULL DEFAULT 'all',
+  scope         TEXT NOT NULL,
+  class_code    TEXT NOT NULL,
+  student_no    TEXT NOT NULL,
+  done_count    INTEGER NOT NULL,
+  correct_count INTEGER NOT NULL,
+  accuracy      REAL NOT NULL,
+  avg_seconds   REAL NOT NULL,
+  score         REAL NOT NULL,
+  rank          INTEGER NOT NULL,
+  computed_at   TEXT NOT NULL,
+  PRIMARY KEY (
+    snapshot_date, window_label, scope, class_code, student_no
+  )
+)
+"""
+
+LEADERBOARD_SNAPSHOT_POSTGRES_DDL = """
+CREATE TABLE IF NOT EXISTS leaderboard_snapshot (
+  snapshot_date TEXT NOT NULL,
+  window_label  TEXT NOT NULL DEFAULT 'all',
+  scope         TEXT NOT NULL,
+  class_code    TEXT NOT NULL,
+  student_no    TEXT NOT NULL,
+  done_count    INTEGER NOT NULL,
+  correct_count INTEGER NOT NULL,
+  accuracy      REAL NOT NULL,
+  avg_seconds   REAL NOT NULL,
+  score         REAL NOT NULL,
+  rank          INTEGER NOT NULL,
+  computed_at   TEXT NOT NULL,
+  PRIMARY KEY (
+    snapshot_date, window_label, scope, class_code, student_no
+  )
+)
+"""
+
 LEADERBOARD_TABLE_DDL_STATEMENTS = (
     (LEADERBOARD_DAILY_SQLITE_DDL, LEADERBOARD_DAILY_POSTGRES_DDL),
+    (LEADERBOARD_SNAPSHOT_SQLITE_DDL, LEADERBOARD_SNAPSHOT_POSTGRES_DDL),
 )
 
 LEADERBOARD_INDEX_DDL_STATEMENTS = (
@@ -114,6 +155,12 @@ LEADERBOARD_INDEX_DDL_STATEMENTS = (
     """
     CREATE INDEX IF NOT EXISTS ix_lb_daily_class_rank
     ON leaderboard_daily(snapshot_date, class_code, rank)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_lb_snapshot_window_rank
+    ON leaderboard_snapshot(
+      snapshot_date, window_label, scope, class_code, rank
+    )
     """,
     """
     CREATE INDEX IF NOT EXISTS ix_ac_class_student

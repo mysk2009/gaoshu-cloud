@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date as Date, datetime
+from datetime import date as Date, datetime, timedelta
 import threading
 import time
 from typing import Any
@@ -32,11 +32,7 @@ WITH dated_attempts AS (
     AND TRIM(a.student_no) <> ''
     AND a.qid IS NOT NULL
     AND TRIM(a.qid) <> ''
-    AND SUBSTR(
-      COALESCE(NULLIF(TRIM(a.ts), ''), a.received_at),
-      1,
-      10
-    ) = ?
+    __WINDOW_FILTER__
 ),
 ranked_attempts AS (
   SELECT
@@ -100,11 +96,7 @@ WITH dated_attempts AS (
   FROM attempts_cloud AS a
   WHERE a.qid IS NOT NULL
     AND TRIM(a.qid) <> ''
-    AND SUBSTR(
-      COALESCE(NULLIF(TRIM(a.ts), ''), a.received_at),
-      1,
-      10
-    ) = ?
+    __WINDOW_FILTER__
 ),
 ranked_attempts AS (
   SELECT
@@ -164,6 +156,32 @@ def _normalize_snapshot_date(value: Date | str | None) -> Date:
     raise ValueError("日期格式必须为 YYYY-MM-DD")
 
 
+def _window_details(
+    snapshot_day: Date,
+    since_days: int | None,
+) -> tuple[str, str | None]:
+    if since_days is None:
+        return "all", None
+    if isinstance(since_days, bool) or since_days < 1:
+        raise ValueError("since_days must be a positive integer")
+    window_label = f"{since_days}d"
+    cutoff = snapshot_day - timedelta(days=since_days - 1)
+    return window_label, cutoff.isoformat()
+
+
+def _window_stats_sql(template: str, cutoff: str | None) -> str:
+    if cutoff is None:
+        return template.replace("__WINDOW_FILTER__", "")
+    event_filter = """
+    AND SUBSTR(
+      COALESCE(NULLIF(TRIM(a.ts), ''), a.received_at),
+      1,
+      10
+    ) >= ?
+"""
+    return template.replace("__WINDOW_FILTER__", event_filter)
+
+
 def _aggregate_from_row(
     database: Database,
     row: Any,
@@ -196,6 +214,7 @@ def _aggregate_from_row(
 
 def _snapshot_rows(
     snapshot_date: str,
+    window_label: str,
     computed_at: str,
     aggregates: list[dict[str, Any]],
 ) -> list[tuple[Any, ...]]:
@@ -220,6 +239,7 @@ def _snapshot_rows(
         snapshot_rows.append(
             (
                 snapshot_date,
+                window_label,
                 item["scope"],
                 item["class_code"],
                 item["student_no"],
@@ -235,26 +255,55 @@ def _snapshot_rows(
     return snapshot_rows
 
 
+def _sample(aggregates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    ranked = sorted(
+        aggregates,
+        key=lambda item: (
+            -item["score"],
+            -item["correct_count"],
+            item["avg_seconds"],
+            item["student_no"],
+        ),
+    )
+    return [
+        {
+            "student_no": item["student_no"],
+            "done_count": item["done_count"],
+            "correct_count": item["correct_count"],
+            "score": round(item["score"], 2),
+        }
+        for item in ranked[:3]
+    ]
+
+
 def rebuild_leaderboard(
     database: Database,
     date: Date | str | None = None,
+    since_days: int | None = None,
 ) -> dict[str, Any]:
-    """Rebuild one day's class and global leaderboard snapshots."""
+    """Rebuild cumulative class and global leaderboard snapshots."""
     started_at = time.perf_counter()
     snapshot_day = _normalize_snapshot_date(date)
+    window_label, cutoff = _window_details(snapshot_day, since_days)
     snapshot_date = snapshot_day.isoformat()
     computed_at = datetime.now().isoformat(timespec="seconds")
+    class_stats_sql = _window_stats_sql(LEADERBOARD_STATS_SQL, cutoff)
+    global_stats_sql = _window_stats_sql(
+        GLOBAL_LEADERBOARD_STATS_SQL,
+        cutoff,
+    )
+    stats_params = (cutoff,) if cutoff is not None else ()
 
     with database.transaction() as connection:
         aggregate_rows = database.fetchall(
             connection,
-            LEADERBOARD_STATS_SQL,
-            (snapshot_date,),
+            class_stats_sql,
+            stats_params,
         )
         global_aggregate_rows = database.fetchall(
             connection,
-            GLOBAL_LEADERBOARD_STATS_SQL,
-            (snapshot_date,),
+            global_stats_sql,
+            stats_params,
         )
 
         class_aggregates = [
@@ -267,11 +316,13 @@ def rebuild_leaderboard(
         ]
         class_rows = _snapshot_rows(
             snapshot_date,
+            window_label,
             computed_at,
             class_aggregates,
         )
         global_rows = _snapshot_rows(
             snapshot_date,
+            window_label,
             computed_at,
             global_aggregates,
         )
@@ -279,18 +330,21 @@ def rebuild_leaderboard(
 
         database.execute(
             connection,
-            "DELETE FROM leaderboard_daily WHERE snapshot_date = ?",
-            (snapshot_date,),
+            """
+            DELETE FROM leaderboard_snapshot
+            WHERE snapshot_date = ? AND window_label = ?
+            """,
+            (snapshot_date, window_label),
         )
         for row in leaderboard_rows:
             database.execute(
                 connection,
                 """
-                INSERT INTO leaderboard_daily
-                  (snapshot_date, scope, class_code, student_no,
+                INSERT INTO leaderboard_snapshot
+                  (snapshot_date, window_label, scope, class_code, student_no,
                    done_count, correct_count, accuracy, avg_seconds,
                    score, rank, computed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 row,
             )
@@ -300,28 +354,35 @@ def rebuild_leaderboard(
         "rows": len(leaderboard_rows),
         "class_rows": len(class_rows),
         "global_rows": len(global_rows),
+        "window_label": window_label,
         "elapsed_ms": elapsed_ms,
         "snapshot_date": snapshot_date,
+        "sample": _sample(global_aggregates),
     }
 
 
-def _snapshot_exists(database: Database, snapshot_date: str) -> bool:
+def _snapshot_exists(
+    database: Database,
+    snapshot_date: str,
+    window_label: str = "all",
+) -> bool:
     with database.connection() as connection:
         row = database.fetchone(
             connection,
             """
             SELECT 1 AS present
-            FROM leaderboard_daily
-            WHERE snapshot_date = ? AND scope = 'global'
+            FROM leaderboard_snapshot
+            WHERE snapshot_date = ? AND window_label = ?
+              AND scope = 'global'
             LIMIT 1
             """,
-            (snapshot_date,),
+            (snapshot_date, window_label),
         )
     return row is not None
 
 
 def schedule_today_leaderboard_if_missing(database: Database) -> threading.Thread:
-    """Check today's snapshot in the background and build it when absent."""
+    """Build today's cumulative snapshot in the background when absent."""
 
     def run() -> None:
         snapshot_date = Date.today().isoformat()
@@ -335,7 +396,8 @@ def schedule_today_leaderboard_if_missing(database: Database) -> threading.Threa
             result = rebuild_leaderboard(database, snapshot_date)
             print(
                 "[leaderboard] bootstrap snapshot "
-                f"date={result['snapshot_date']} rows={result['rows']} "
+                f"date={result['snapshot_date']} "
+                f"window={result['window_label']} rows={result['rows']} "
                 f"elapsed_ms={result['elapsed_ms']}",
                 flush=True,
             )
@@ -348,7 +410,7 @@ def schedule_today_leaderboard_if_missing(database: Database) -> threading.Threa
 
     thread = threading.Thread(
         target=run,
-        name="leaderboard-daily-bootstrap",
+        name="leaderboard-cumulative-bootstrap",
         daemon=True,
     )
     thread.start()
@@ -370,10 +432,18 @@ def _public_item(database: Database, row: Any, me_student_no: str | None) -> dic
 
 
 @router.post("/api/admin/leaderboard/rebuild")
-def rebuild_leaderboard_admin(request: Request, date: str | None = None) -> dict:
+def rebuild_leaderboard_admin(
+    request: Request,
+    date: str | None = None,
+    since_days: int | None = Query(default=None, ge=1),
+) -> dict:
     _check_admin(request)
     try:
-        return rebuild_leaderboard(request.app.state.database, date)
+        return rebuild_leaderboard(
+            request.app.state.database,
+            date,
+            since_days,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -384,12 +454,17 @@ def get_leaderboard(
     class_code: str | None = None,
     limit: int = Query(default=20, ge=1, le=100),
     student_no: str | None = None,
+    since_days: int | None = Query(default=None, ge=1),
 ) -> dict:
     normalized_class_code = normalize_class_code(class_code)
     scope = "class" if normalized_class_code else "global"
     snapshot_class_code = normalized_class_code if scope == "class" else ""
     public_class_code = normalized_class_code if scope == "class" else None
     me_student_no = normalize_student_no(student_no) or None
+    try:
+        window_label, _ = _window_details(Date.today(), since_days)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     database = request.app.state.database
 
     with database.transaction() as connection:
@@ -397,10 +472,10 @@ def get_leaderboard(
             connection,
             """
             SELECT MAX(snapshot_date) AS snapshot_date
-            FROM leaderboard_daily
-            WHERE scope = ? AND class_code = ?
+            FROM leaderboard_snapshot
+            WHERE window_label = ? AND scope = ? AND class_code = ?
             """,
-            (scope, snapshot_class_code),
+            (window_label, scope, snapshot_class_code),
         )
         snapshot_date = (
             database.row_value(latest, "snapshot_date") if latest is not None else None
@@ -409,6 +484,7 @@ def get_leaderboard(
             return {
                 "scope": scope,
                 "class_code": public_class_code,
+                "window_label": window_label,
                 "snapshot_date": None,
                 "computed_at": None,
                 "total_students": 0,
@@ -420,10 +496,11 @@ def get_leaderboard(
             connection,
             """
             SELECT COUNT(*) AS total_students, MAX(computed_at) AS computed_at
-            FROM leaderboard_daily
-            WHERE snapshot_date = ? AND scope = ? AND class_code = ?
+            FROM leaderboard_snapshot
+            WHERE snapshot_date = ? AND window_label = ?
+              AND scope = ? AND class_code = ?
             """,
-            (snapshot_date, scope, snapshot_class_code),
+            (snapshot_date, window_label, scope, snapshot_class_code),
         )
         item_rows = database.fetchall(
             connection,
@@ -431,12 +508,19 @@ def get_leaderboard(
             SELECT
               rank, student_no, done_count, correct_count,
               accuracy, avg_seconds, score
-            FROM leaderboard_daily
-            WHERE snapshot_date = ? AND scope = ? AND class_code = ?
+            FROM leaderboard_snapshot
+            WHERE snapshot_date = ? AND window_label = ?
+              AND scope = ? AND class_code = ?
             ORDER BY rank, student_no
             LIMIT ?
             """,
-            (snapshot_date, scope, snapshot_class_code, limit),
+            (
+                snapshot_date,
+                window_label,
+                scope,
+                snapshot_class_code,
+                limit,
+            ),
         )
         me = None
         if me_student_no:
@@ -446,12 +530,14 @@ def get_leaderboard(
                 SELECT
                   rank, student_no, done_count, correct_count,
                   accuracy, avg_seconds, score
-                FROM leaderboard_daily
-                WHERE snapshot_date = ? AND scope = ? AND class_code = ?
+                FROM leaderboard_snapshot
+                WHERE snapshot_date = ? AND window_label = ?
+                  AND scope = ? AND class_code = ?
                   AND student_no = ?
                 """,
                 (
                     snapshot_date,
+                    window_label,
                     scope,
                     snapshot_class_code,
                     me_student_no,
@@ -464,6 +550,7 @@ def get_leaderboard(
     return {
         "scope": scope,
         "class_code": public_class_code,
+        "window_label": window_label,
         "snapshot_date": snapshot_date,
         "computed_at": database.row_value(summary, "computed_at"),
         "total_students": int(database.row_value(summary, "total_students") or 0),
