@@ -364,6 +364,51 @@ TEACHER_ACCOUNT_TABLE_DDL_STATEMENTS = (
     (TEACHER_ACCOUNTS_SQLITE_DDL, TEACHER_ACCOUNTS_POSTGRES_DDL),
 )
 
+USAGE_EVENTS_SQLITE_DDL = """
+CREATE TABLE IF NOT EXISTS usage_events (
+  id           INTEGER PRIMARY KEY,
+  device_uuid  TEXT NOT NULL,
+  class_code   TEXT,
+  nickname     TEXT,
+  app_version  TEXT,
+  platform     TEXT,
+  event_type   TEXT NOT NULL,
+  duration_sec INTEGER,
+  event_date   TEXT NOT NULL,
+  created_at   TEXT NOT NULL
+)
+"""
+
+USAGE_EVENTS_POSTGRES_DDL = """
+CREATE TABLE IF NOT EXISTS usage_events (
+  id           SERIAL PRIMARY KEY,
+  device_uuid  TEXT NOT NULL,
+  class_code   TEXT,
+  nickname     TEXT,
+  app_version  TEXT,
+  platform     TEXT,
+  event_type   TEXT NOT NULL,
+  duration_sec INTEGER,
+  event_date   TEXT NOT NULL,
+  created_at   TEXT NOT NULL
+)
+"""
+
+USAGE_EVENT_TABLE_DDL_STATEMENTS = (
+    (USAGE_EVENTS_SQLITE_DDL, USAGE_EVENTS_POSTGRES_DDL),
+)
+
+USAGE_EVENT_INDEX_DDL_STATEMENTS = (
+    """
+    CREATE INDEX IF NOT EXISTS idx_usage_events_date
+    ON usage_events(event_date)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_usage_events_device
+    ON usage_events(device_uuid, event_date)
+    """,
+)
+
 QBANK_INDEX_DDL_STATEMENTS = (
     """
     CREATE INDEX IF NOT EXISTS idx_qbank_change_class_seq
@@ -426,6 +471,12 @@ def ensure_schema(database: Database) -> None:
             connection.execute(
                 sqlite_ddl if database.backend == "sqlite" else postgres_ddl
             )
+        for sqlite_ddl, postgres_ddl in USAGE_EVENT_TABLE_DDL_STATEMENTS:
+            connection.execute(
+                sqlite_ddl if database.backend == "sqlite" else postgres_ddl
+            )
+        for statement in USAGE_EVENT_INDEX_DDL_STATEMENTS:
+            connection.execute(statement)
         for statement in QBANK_INDEX_DDL_STATEMENTS:
             connection.execute(statement)
         for sqlite_ddl, postgres_ddl in LEADERBOARD_TABLE_DDL_STATEMENTS:

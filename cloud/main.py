@@ -21,6 +21,7 @@ from cloud.routes_qbank import router as qbank_router
 from cloud.routes_sync import router as sync_router
 from cloud.routes_teacher import router as teacher_router
 from cloud.routes_teacher_accounts import router as teacher_accounts_router
+from cloud.routes_telemetry import router as telemetry_router
 from cloud.schema import ensure_schema
 
 
@@ -68,6 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(leaderboard_router)
     app.include_router(teacher_router)
     app.include_router(teacher_accounts_router)
+    app.include_router(telemetry_router)
     app.include_router(export_router)
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     return app
