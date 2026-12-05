@@ -23,6 +23,7 @@ WITH dated_attempts AS (
     a.qid,
     a.correct,
     a.use_sec,
+    a.level,
     a.attempt_id,
     a.received_at,
     COALESCE(NULLIF(TRIM(a.ts), ''), a.received_at) AS event_at
@@ -42,6 +43,7 @@ ranked_attempts AS (
     d.qid,
     d.correct,
     d.use_sec,
+    d.level,
     ROW_NUMBER() OVER (
       PARTITION BY d.class_code, d.device_uuid, d.qid
       ORDER BY d.event_at DESC, d.received_at DESC, d.attempt_id DESC
@@ -60,6 +62,13 @@ SELECT
       ELSE 0
     END
   ) AS correct_count,
+  SUM(
+    CASE
+      WHEN r.attempt_order = 1 AND r.correct = 1
+      THEN 1.0 + 0.25 * COALESCE(r.level, 0)
+      ELSE 0
+    END
+  ) AS weighted_correct,
   COALESCE(
     AVG(
       CASE
@@ -84,6 +93,7 @@ WITH dated_attempts AS (
     a.qid,
     a.correct,
     a.use_sec,
+    a.level,
     a.attempt_id,
     a.received_at,
     COALESCE(NULLIF(TRIM(a.ts), ''), a.received_at) AS event_at
@@ -100,6 +110,7 @@ ranked_attempts AS (
     d.qid,
     d.correct,
     d.use_sec,
+    d.level,
     ROW_NUMBER() OVER (
       PARTITION BY d.device_uuid, d.qid
       ORDER BY
@@ -120,6 +131,13 @@ SELECT
       ELSE 0
     END
   ) AS correct_count,
+  SUM(
+    CASE
+      WHEN r.attempt_order = 1 AND r.correct = 1
+      THEN 1.0 + 0.25 * COALESCE(r.level, 0)
+      ELSE 0
+    END
+  ) AS weighted_correct,
   COALESCE(
     AVG(
       CASE
@@ -226,13 +244,15 @@ def _aggregate_from_row(
     device_uuid = str(database.row_value(row, "device_uuid")).strip()
     done_count = int(database.row_value(row, "done_count") or 0)
     correct_count = int(database.row_value(row, "correct_count") or 0)
+    weighted_correct = float(
+        database.row_value(row, "weighted_correct") or 0
+    )
     avg_seconds = float(database.row_value(row, "avg_seconds") or 0)
     accuracy = correct_count / done_count if done_count else 0.0
-    score = (
-        correct_count * 1.0
-        + done_count * 0.2
-        - min(avg_seconds, 300.0) / 300.0 * 2.0
-    )
+    accuracy_bonus = accuracy * done_count * 0.5
+    breadth_bonus = done_count * 0.2
+    speed_penalty = min(avg_seconds, 300.0) / 300.0 * 2.0
+    score = weighted_correct + accuracy_bonus + breadth_bonus - speed_penalty
     return {
         "scope": scope,
         "class_code": (
@@ -244,6 +264,7 @@ def _aggregate_from_row(
         "display_name": _display_name(database, row, device_uuid),
         "done_count": done_count,
         "correct_count": correct_count,
+        "weighted_correct": weighted_correct,
         "accuracy": accuracy,
         "avg_seconds": avg_seconds,
         "score": score,
@@ -312,6 +333,7 @@ def _sample(aggregates: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "display_name": item["display_name"],
             "done_count": item["done_count"],
             "correct_count": item["correct_count"],
+            "weighted_correct": round(item["weighted_correct"], 2),
             "score": round(item["score"], 2),
         }
         for item in ranked[:3]

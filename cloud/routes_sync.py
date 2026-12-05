@@ -139,6 +139,16 @@ def _normalize_use_sec(value: Any) -> int | None:
     return min(seconds, MAX_USE_SECONDS)
 
 
+def _normalize_level(value: Any) -> int | None:
+    try:
+        level = int(value)
+    except (TypeError, ValueError):
+        return None
+    if level < 0 or level > 5:
+        return None
+    return level
+
+
 def _receive_personal(
     request: Request,
     attempts: Any,
@@ -188,8 +198,8 @@ def _receive_personal(
         statement = """
             INSERT INTO attempts_cloud
               (device_uuid, attempt_id, class_code, student_no, qid, correct,
-               use_sec, error_type, ts, received_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               use_sec, level, error_type, ts, received_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(device_uuid, attempt_id) DO UPDATE SET
               error_type = CASE
                 WHEN COALESCE(attempts_cloud.error_type, '') IN ('', 'none')
@@ -237,6 +247,7 @@ def _receive_personal(
                     qid,
                     correct,
                     _normalize_use_sec(attempt.get("use_sec")),
+                    _normalize_level(attempt.get("level")),
                     _optional_text(attempt.get("error_type")),
                     _optional_text(attempt.get("ts")),
                     now,
@@ -550,8 +561,8 @@ async def receive_attempts(request: Request) -> dict:
         statement = """
             INSERT INTO attempts_cloud
               (device_uuid, attempt_id, class_code, student_no, qid, correct,
-               use_sec, error_type, ts, received_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               use_sec, level, error_type, ts, received_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(device_uuid, attempt_id) DO UPDATE SET
               error_type = CASE
                 WHEN COALESCE(attempts_cloud.error_type, '') IN ('', 'none')
@@ -588,6 +599,7 @@ async def receive_attempts(request: Request) -> dict:
                     qid,
                     correct,
                     _normalize_use_sec(attempt.get("use_sec")),
+                    _normalize_level(attempt.get("level")),
                     _optional_text(attempt.get("error_type")),
                     _optional_text(attempt.get("ts")),
                     now,

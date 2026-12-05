@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS classes_cloud (
       qid         TEXT NOT NULL,
       correct     SMALLINT,
       use_sec     INTEGER,
+      level       INTEGER,
       error_type  TEXT,
       ts          TEXT,
       received_at TEXT,
@@ -524,10 +525,18 @@ def ensure_schema(database: Database) -> None:
                 connection.execute(
                     "ALTER TABLE attempts_cloud ADD COLUMN student_no TEXT"
                 )
+            if "level" not in attempt_columns:
+                connection.execute(
+                    "ALTER TABLE attempts_cloud ADD COLUMN level INTEGER"
+                )
         else:
             connection.execute(
                 "ALTER TABLE attempts_cloud "
                 "ADD COLUMN IF NOT EXISTS student_no TEXT"
+            )
+            connection.execute(
+                "ALTER TABLE attempts_cloud "
+                "ADD COLUMN IF NOT EXISTS level INTEGER"
             )
 
         backfill_cursor = database.execute(
