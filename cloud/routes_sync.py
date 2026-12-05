@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import threading
 import time
 from typing import Any
@@ -139,6 +139,147 @@ def _normalize_use_sec(value: Any) -> int | None:
     return min(seconds, MAX_USE_SECONDS)
 
 
+def _receive_personal(
+    request: Request,
+    attempts: Any,
+    nickname: str | None,
+    raw_device_uuid: Any,
+) -> dict:
+    if not isinstance(raw_device_uuid, str) or not raw_device_uuid.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="设备标识不能为空，请刷新页面后重试",
+        )
+    device_uuid = raw_device_uuid.strip()
+    if not isinstance(attempts, list):
+        raise HTTPException(status_code=400, detail="attempts 必须是数组")
+    if len(attempts) > 5000:
+        raise HTTPException(status_code=400, detail="单次提交过多，请分批")
+    personal_nickname = (
+        _normalize_nickname(nickname)
+        if isinstance(nickname, str) and nickname.strip()
+        else "匿名同学"
+    )
+
+    database = request.app.state.database
+    now = datetime.now(timezone.utc).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    with database.transaction() as connection:
+        recent_row = database.fetchone(
+            connection,
+            """
+            SELECT COUNT(*) AS total
+            FROM attempts_cloud
+            WHERE device_uuid = ?
+              AND COALESCE(NULLIF(TRIM(ts), ''), received_at) >= ?
+            """,
+            (device_uuid, cutoff),
+        )
+        recent_total = int(database.row_value(recent_row, "total") or 0)
+        if recent_total >= 3000:
+            raise HTTPException(
+                status_code=429,
+                detail="今天提交太多了，明天再来",
+            )
+
+        accepted = 0
+        skipped = 0
+        seen_attempt_ids: set[str] = set()
+        statement = """
+            INSERT INTO attempts_cloud
+              (device_uuid, attempt_id, class_code, student_no, qid, correct,
+               use_sec, error_type, ts, received_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(device_uuid, attempt_id) DO UPDATE SET
+              error_type = CASE
+                WHEN COALESCE(attempts_cloud.error_type, '') IN ('', 'none')
+                 AND COALESCE(excluded.error_type, '') NOT IN ('', 'none')
+                THEN excluded.error_type
+                ELSE attempts_cloud.error_type
+              END
+        """
+
+        for attempt in attempts:
+            if not isinstance(attempt, dict):
+                skipped += 1
+                continue
+            qid = attempt.get("qid")
+            attempt_id = attempt.get("attempt_id")
+            if not isinstance(qid, str) or not qid.strip():
+                skipped += 1
+                continue
+            if not isinstance(attempt_id, str) or not attempt_id.strip():
+                skipped += 1
+                continue
+            correct = _normalize_correct(attempt.get("correct"))
+            if correct is None:
+                skipped += 1
+                continue
+
+            attempt_key = attempt_id.strip()
+            existing_row = database.fetchone(
+                connection,
+                """
+                SELECT 1 AS present
+                FROM attempts_cloud
+                WHERE device_uuid = ? AND attempt_id = ?
+                """,
+                (device_uuid, attempt_key),
+            )
+            database.execute(
+                connection,
+                statement,
+                (
+                    device_uuid,
+                    attempt_key,
+                    "",
+                    None,
+                    qid,
+                    correct,
+                    _normalize_use_sec(attempt.get("use_sec")),
+                    _optional_text(attempt.get("error_type")),
+                    _optional_text(attempt.get("ts")),
+                    now,
+                ),
+            )
+            if existing_row is None and attempt_key not in seen_attempt_ids:
+                accepted += 1
+            seen_attempt_ids.add(attempt_key)
+
+        database.execute(
+            connection,
+            """
+            INSERT INTO devices
+              (device_uuid, class_code, nickname, student_no, real_name,
+               verified_at, attempts, first_at, last_at)
+            VALUES (?, '', ?, NULL, NULL, ?, ?, ?, ?)
+            ON CONFLICT(device_uuid) DO UPDATE SET
+              nickname = ?, last_at = ?,
+              attempts = COALESCE(devices.attempts, 0) + ?
+            WHERE devices.device_uuid = ?
+            """,
+            (
+                device_uuid,
+                personal_nickname,
+                now,
+                accepted,
+                now,
+                now,
+                personal_nickname,
+                now,
+                accepted,
+                device_uuid,
+            ),
+        )
+
+    return {
+        "accepted": accepted,
+        "skipped": skipped,
+        "reports_accepted": 0,
+        "reports_duplicated": 0,
+    }
+
+
 @router.post("/sync/receive")
 async def receive_attempts(request: Request) -> dict:
     try:
@@ -151,11 +292,26 @@ async def receive_attempts(request: Request) -> dict:
     class_code = normalize_class_code(payload.get("class_code"))
     raw_device_uuid = payload.get("device_uuid")
     attempts = payload.get("attempts")
-    nickname = (
-        _normalize_nickname(payload.get("nickname"))
-        if "nickname" in payload
-        else None
-    )
+    raw_nickname = payload.get("nickname")
+    nickname = None
+    if class_code and "nickname" in payload:
+        nickname = _normalize_nickname(raw_nickname)
+    elif (
+        "nickname" in payload
+        and raw_nickname is not None
+        and not (
+            isinstance(raw_nickname, str)
+            and not raw_nickname.strip()
+        )
+    ):
+        nickname = _normalize_nickname(raw_nickname)
+    if not class_code:
+        return _receive_personal(
+            request,
+            attempts,
+            nickname,
+            raw_device_uuid,
+        )
     raw_reports = payload.get("reports")
     reports: list[Any] = []
     if raw_reports is not None:
